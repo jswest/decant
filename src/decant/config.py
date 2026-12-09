@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
@@ -18,8 +19,28 @@ class ConfigMissingError(Exception):
     """Raised when ~/.decant/config.yaml does not exist."""
 
 
+LLMProvider = Literal["ollama", "openai"]
+
+DEFAULT_HOSTS: dict[str, str] = {
+    "ollama": "http://localhost:11434",
+    "openai": "http://localhost:8000/v1",
+}
+
+
 class OllamaConfig(BaseModel):
+    """Settings for the summary-mode LLM.
+
+    The section keeps its historical `ollama:` name for backward compatibility,
+    but `provider` selects the wire protocol:
+
+    - `ollama` (default): Ollama's native `/api/chat` + `/api/tags`.
+    - `openai`: any OpenAI-compatible server (`/v1/chat/completions` +
+      `/v1/models`), e.g. oMLX, LM Studio, llama.cpp's llama-server, vLLM.
+    """
+
+    provider: LLMProvider = "ollama"
     host: str = "http://localhost:11434"
+    api_key: str | None = None
     model: str = "qwen3:32b"
     fast_model: str | None = None
     request_timeout_s: int = 300
@@ -69,6 +90,8 @@ def load_config(path: Path | None = None) -> Config:
         data = yaml.safe_load(f) or {}
     if env_key := os.environ.get("BRAVE_SEARCH_API_KEY"):
         data.setdefault("search", {})["brave_api_key"] = env_key
+    if env_key := os.environ.get("DECANT_LLM_API_KEY"):
+        data.setdefault("ollama", {})["api_key"] = env_key
     return Config.model_validate(data)
 
 

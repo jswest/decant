@@ -2,7 +2,7 @@
 
 > Clarifying the web for CLI agents.
 
-`decant` is a polite, local-first command-line tool that turns a URL into clean markdown and, optionally, a structured set of findings produced by a local LLM via Ollama.
+`decant` is a polite, local-first command-line tool that turns a URL into clean markdown and, optionally, a structured set of findings produced by a local LLM via Ollama or any OpenAI-compatible server.
 
 It exists to save context tokens for hosted coding agents (Claude Code, Cursor, etc.) that would otherwise burn 10k–50k tokens fetching a full web page. The heavy work — browser rendering, content extraction, summarization — stays on your own machine.
 
@@ -23,7 +23,7 @@ The shape of the tradeoff: decant trades 4–6× more wall-clock for 25–75% of
 
 ## Install
 
-Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/), plus a running Ollama instance for summary mode and a [Brave Search API](https://api.search.brave.com/) key for `decant search` (free tier covers light use; paid tier is $5/1k requests).
+Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/), plus a running Ollama instance (or any OpenAI-compatible server, e.g. oMLX, LM Studio, llama.cpp's `llama-server`, vLLM) for summary mode and a [Brave Search API](https://api.search.brave.com/) key for `decant search` (free tier covers light use; paid tier is $5/1k requests).
 
 ```bash
 git clone https://github.com/<you>/decant && cd decant
@@ -264,9 +264,11 @@ Emits `{"version": "...", "config_path": "...", "cache_dir": "..."}`.
 contact_email: john@example.com         # required, embedded in User-Agent
 
 ollama:
+  provider: ollama                       # or "openai" for any OpenAI-compatible server
   host: http://localhost:11434
   model: qwen3:32b
   fast_model: qwen3:8b                   # optional; when set, becomes the summary-mode default (use --accurate to opt out)
+  api_key: null                          # optional; openai provider only. DECANT_LLM_API_KEY env var overrides
   request_timeout_s: 300
 
 cache:
@@ -288,6 +290,22 @@ search:
   default_country: us
   default_lang: en
 ```
+
+### Using an OpenAI-compatible server instead of Ollama
+
+The `ollama:` section keeps its name for backward compatibility, but `provider: openai` switches decant to the OpenAI wire protocol: summaries go to `<host>/chat/completions` with the result schema in `response_format` (`json_schema`), and `decant config` lists models from `<host>/models`. `host` may be given with or without the trailing `/v1`. For example, with [oMLX](https://github.com/jundot/omlx) on its default port:
+
+```yaml
+ollama:
+  provider: openai
+  host: http://localhost:8000/v1
+  model: Qwen3-32B-4bit                  # model id as listed by GET /v1/models
+  fast_model: Qwen3-8B-4bit
+  api_key: null                          # set if the server requires one
+```
+
+Error codes (`ollama_unavailable`, `ollama_timeout`, `ollama_bad_json`) and `meta.ollama_ms` keep their names regardless of provider.
+
 
 The User-Agent is not configurable. It is built from `contact_email` and the package version: `Decant/<version> (+mailto:<contact_email>)`.
 

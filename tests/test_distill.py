@@ -11,6 +11,7 @@ from decant.distill import (
     OllamaUnavailableError,
     build_prompt,
     distill,
+    openai_base_url,
     truncate,
 )
 
@@ -197,3 +198,158 @@ async def test_distill_terse_returns_terse_result():
     assert isinstance(result, TerseDistillResult)
     assert result.findings[0].context == "Intro"
     assert not hasattr(result.findings[0], "quote")
+
+
+# ---------------------------------------------------------------------------
+# provider="openai" (OpenAI-compatible servers: oMLX, LM Studio, vLLM, ...)
+# ---------------------------------------------------------------------------
+
+
+def _openai_response(content: str) -> dict:
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+
+
+_VALID_JSON = json.dumps(
+    {"answer": "Yes.", "page_topic": "A page about things.", "findings": []}
+)
+
+
+@pytest.mark.parametrize(
+    "host,expected",
+    [
+        ("http://localhost:8000", "http://localhost:8000/v1"),
+        ("http://localhost:8000/", "http://localhost:8000/v1"),
+        ("http://localhost:8000/v1", "http://localhost:8000/v1"),
+        ("http://localhost:8000/v1/", "http://localhost:8000/v1"),
+    ],
+)
+def test_openai_base_url_normalizes(host, expected):
+    assert openai_base_url(host) == expected
+
+
+@pytest.mark.asyncio
+async def test_distill_openai_request_shape():
+    captured: dict = {}
+
+    def handler(req):
+        captured["url"] = str(req.url)
+        captured["headers"] = req.headers
+        captured["body"] = json.loads(req.content)
+        return httpx.Response(200, json=_openai_response(_VALID_JSON))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result, _, _ = await distill(
+            client,
+            "http://localhost:8000/v1",
+            "Qwen3-8B-4bit",
+            "Q?",
+            "md",
+            timeout_s=10,
+            provider="openai",
+            api_key="sk-local",
+        )
+    assert result.answer == "Yes."
+    assert captured["url"] == "http://localhost:8000/v1/chat/completions"
+    assert captured["headers"]["authorization"] == "Bearer sk-local"
+    body = captured["body"]
+    assert "format" not in body
+    assert body["stream"] is False
+    rf = body["response_format"]
+    assert rf["type"] == "json_schema"
+    assert "answer" in rf["json_schema"]["schema"]["properties"]
+
+
+@pytest.mark.asyncio
+async def test_distill_openai_no_auth_header_without_key():
+    captured: dict = {}
+
+    def handler(req):
+        captured["headers"] = req.headers
+        return httpx.Response(200, json=_openai_response(_VALID_JSON))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await distill(
+            client, "http://x", "m", "Q?", "md", timeout_s=10, provider="openai"
+        )
+    assert "authorization" not in captured["headers"]
+
+
+@pytest.mark.asyncio
+async def test_distill_openai_strips_leading_think_block():
+    content = "<think>\nreasoning here\n</think>\n\n" + _VALID_JSON
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, json=_openai_response(content))
+    )
+    async with httpx.AsyncClient(transport=transport) as client:
+        result, _, _ = await distill(
+            client, "http://x", "m", "Q?", "md", timeout_s=10, provider="openai"
+        )
+    assert result.answer == "Yes."
+
+
+@pytest.mark.asyncio
+async def test_distill_openai_terse_schema_has_no_quote():
+    captured: dict = {}
+    terse = json.dumps(
+        {
+            "answer": "Yes.",
+            "page_topic": "t",
+            "findings": [{"context": "Intro", "relevance": "high"}],
+        }
+    )
+
+    def handler(req):
+        captured["body"] = json.loads(req.content)
+        return httpx.Response(200, json=_openai_response(terse))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await distill(
+            client,
+            "http://x",
+            "m",
+            "Q?",
+            "md",
+            timeout_s=10,
+            terse=True,
+            provider="openai",
+        )
+    assert "quote" not in json.dumps(captured["body"]["response_format"])
+
+
+@pytest.mark.asyncio
+async def test_distill_openai_bad_json_retries_then_raises():
+    calls = 0
+
+    def handler(req):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json=_openai_response("not-json"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(OllamaBadJsonError):
+            await distill(
+                client, "http://x", "m", "Q?", "md", timeout_s=10, provider="openai"
+            )
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_distill_openai_unavailable_on_401():
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(401, json={"error": "bad key"})
+    )
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(OllamaUnavailableError):
+            await distill(
+                client, "http://x", "m", "Q?", "md", timeout_s=10, provider="openai"
+            )

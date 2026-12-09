@@ -30,11 +30,13 @@ Interactive first-run setup. Reads existing `~/.decant/config.yaml` if present a
 
 Prompts:
 1. **Contact email** (required) — embedded in the User-Agent string so site operators can reach you. No default. Validated as a plausible email.
-2. **Ollama host** (default `http://localhost:11434`).
-3. **Ollama model** (default: first model returned by `ollama list`, else prompts blindly). Validated by hitting `/api/tags` on the host.
-4. **Fast Ollama model** (optional, skip with blank input). Stored under `ollama.fast_model`. When set, becomes the default tier for `decant url --question` (with `--accurate` as the opt-out). Also enables the explicit `--fast` flag. Same `/api/tags` listing as the main model prompt.
-5. **Cache TTL hours** (default `24`).
-6. **Brave Search API key** (optional, skip with blank input). Hidden input. Stored under `search.brave_api_key`. The `BRAVE_SEARCH_API_KEY` env var, if set, overrides the file value at load time.
+2. **LLM provider** — `ollama` (default) or `openai` (any OpenAI-compatible server: oMLX, LM Studio, llama.cpp `llama-server`, vLLM, …). Stored under `ollama.provider`.
+3. **Host** (default `http://localhost:11434` for `ollama`, `http://localhost:8000/v1` for `openai`). If the provider changed since the last run, the default resets to the new provider's default.
+   - **API key** (`openai` only; optional, hidden input, Enter keeps a saved value). Stored under `ollama.api_key`. The `DECANT_LLM_API_KEY` env var, if set, overrides the file value at load time.
+4. **Model** (default: first model listed by the host, else prompts blindly). Listed via `/api/tags` (`ollama`) or `<host>/models` (`openai`).
+5. **Fast model** (optional, skip with blank input). Stored under `ollama.fast_model`. When set, becomes the default tier for `decant url --question` (with `--accurate` as the opt-out). Also enables the explicit `--fast` flag. Same model listing as the main model prompt.
+6. **Cache TTL hours** (default `24`).
+7. **Brave Search API key** (optional, skip with blank input). Hidden input. Stored under `search.brave_api_key`. The `BRAVE_SEARCH_API_KEY` env var, if set, overrides the file value at load time.
 
 Writes `~/.decant/config.yaml`. Creates `~/.decant/cache/` if missing. Idempotent — running it again lets you re-edit.
 
@@ -139,11 +141,13 @@ Location: `~/.decant/config.yaml`. Schema:
 ```yaml
 contact_email: john@example.com         # required, embedded in User-Agent
 
-ollama:
-  host: http://localhost:11434
-  model: qwen3:32b                       # name as it appears in `ollama list`
+ollama:                                  # section name kept for backward compatibility; see `provider`
+  provider: ollama                       # "ollama" (native /api/chat) or "openai" (OpenAI-compatible /v1/chat/completions)
+  host: http://localhost:11434           # for openai, with or without trailing /v1
+  model: qwen3:32b                       # name as it appears in `ollama list` (or GET /v1/models for openai)
   fast_model: qwen3:8b                   # optional; when set, becomes the summary-mode default (--accurate opts out)
-  request_timeout_s: 300                 # ceiling for a single /api/chat call
+  api_key: null                          # optional, openai only; sent as Bearer token. DECANT_LLM_API_KEY env var overrides
+  request_timeout_s: 300                 # ceiling for a single chat call
 
 cache:
   ttl_hours: 24
@@ -185,7 +189,9 @@ For each URL, in order:
     3. BeautifulSoup: select `main, article, [role=main]` (in that order, first hit wins); if none, use `body`. Strip `<script>`, `<style>`, `<nav>`, `<footer>`, `<aside>`. Pipe through `html2text`.
 
     Record which extractor produced the result in `meta.extractor` (one of `readability.js`, `trafilatura`, `bs4+html2text`).
-6. **Distill** (only if mode includes summary) — POST to `<ollama.host>/api/chat`. Single user turn with the prompt below. Pass the Pydantic-derived JSON Schema as Ollama's `format` parameter so generation is constrained to the result shape at decode time. Validate the response with the same Pydantic model before returning.
+6. **Distill** (only if mode includes summary) — single user turn with the prompt below, with the Pydantic-derived JSON Schema passed so generation is constrained to the result shape at decode time. Validate the response with the same Pydantic model before returning.
+    - `provider: ollama` — POST to `<ollama.host>/api/chat`, schema in Ollama's `format` parameter, content read from `message.content`.
+    - `provider: openai` — POST to `<ollama.host>/v1/chat/completions` (host normalized to end in `/v1`), schema in `response_format: {"type": "json_schema", "json_schema": {"name": "distill_result", "schema": ...}}`, content read from `choices[0].message.content`. `Authorization: Bearer <api_key>` when `api_key` is set. A leading `<think>…</think>` block is stripped before validation, for servers that inline reasoning output.
 7. **Compose result JSON** per the output schema.
 8. **Cache write** (unless `--no-cache`) — write the result JSON to `~/.decant/cache/<key>.json`. Set `meta.cached: false` in the returned copy.
 
@@ -309,8 +315,8 @@ Codes (closed set):
 - `robots_disallowed` — robots.txt forbids our UA on this path.
 - `fetch_failed` — Playwright threw (timeout, DNS, connection refused, 4xx/5xx).
 - `extract_empty` — all three extractors returned empty/whitespace.
-- `ollama_unavailable` — could not reach the configured Ollama host.
-- `ollama_timeout` — `/api/chat` exceeded `ollama.request_timeout_s`.
+- `ollama_unavailable` — could not reach the configured LLM host, or it returned HTTP ≥ 400. (Error-code names are kept for both providers.)
+- `ollama_timeout` — the chat request exceeded `ollama.request_timeout_s`.
 - `ollama_bad_json` — model returned non-JSON or JSON that did not match the schema, even after one retry.
 - `config_missing` — no `~/.decant/config.yaml` (run `decant config` first).
 - `config_missing_fast_model` — `--fast` was passed but `ollama.fast_model` is unset. Run `decant config` to set it, or pass `--model X` explicitly.
@@ -414,7 +420,7 @@ Retry: if Pydantic validation fails on the response, retry exactly once with the
 │       ├── fetch.py            # Playwright orchestration
 │       ├── extract.py          # readability.js → trafilatura → bs4+html2text
 │       ├── vendor/              # vendored Mozilla Readability.js (Apache 2.0)
-│       ├── distill.py          # Ollama /api/chat client + prompt
+│       ├── distill.py          # LLM client (Ollama /api/chat or OpenAI-compatible) + prompt
 │       ├── models.py           # pydantic models: DistillResult drives both the
 │       │                       # /api/chat `format` schema and response validation
 │       └── ua.py               # User-Agent string builder
