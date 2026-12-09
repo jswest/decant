@@ -16,6 +16,7 @@ from decant import __version__, cache as cache_mod
 from decant.config import (
     CACHE_DIR,
     CONFIG_PATH,
+    DEFAULT_HOSTS,
     EMAIL_RE,
     Config,
     ConfigMissingError,
@@ -26,7 +27,9 @@ from decant.distill import (
     OllamaBadJsonError,
     OllamaTimeoutError,
     OllamaUnavailableError,
+    auth_headers,
     distill,
+    openai_base_url,
 )
 from decant.extract import ExtractEmptyError, extract as extract_html
 from decant.fetch import FetchFailedError, Fetcher
@@ -66,20 +69,47 @@ def config_cmd() -> None:
         existing = None
 
     email = _prompt_email(existing.contact_email if existing else None)
-    host = click.prompt(
-        "Ollama host",
-        default=existing.ollama.host if existing else "http://localhost:11434",
+    existing_provider = existing.ollama.provider if existing else "ollama"
+    provider = click.prompt(
+        "LLM provider (ollama, or openai for any OpenAI-compatible server "
+        "such as oMLX or LM Studio)",
+        default=existing_provider,
+        type=click.Choice(["ollama", "openai"]),
     )
-    available_models = _list_ollama_models(host)
+    host_default = (
+        existing.ollama.host
+        if existing and provider == existing_provider
+        else DEFAULT_HOSTS[provider]
+    )
+    host = click.prompt(f"{_provider_label(provider)} host", default=host_default)
+    api_key = None
+    if provider == "openai":
+        existing_api_key = existing.ollama.api_key if existing else None
+        api_key = (
+            click.prompt(
+                "API key (press Enter to keep saved value)"
+                if existing_api_key
+                else "API key (optional, leave blank if your server has none)",
+                default=existing_api_key or "",
+                show_default=False,
+                hide_input=True,
+            ).strip()
+            or None
+        )
+    available_models = _list_models(provider, host, api_key)
     if available_models:
         click.echo(f"Available models on {host}: {', '.join(available_models)}")
     else:
-        click.echo(f"(Could not reach {host}/api/tags; prompting blindly.)", err=True)
+        click.echo(
+            f"(Could not list models at {_models_url(provider, host)}; "
+            "prompting blindly.)",
+            err=True,
+        )
     model = _prompt_model(
-        available_models, existing.ollama.model if existing else None
+        available_models, existing.ollama.model if existing else None, provider
     )
     fast_model = _prompt_fast_model(
-        existing.ollama.fast_model if existing else None
+        existing.ollama.fast_model if existing else None, provider
     )
     ttl = click.prompt(
         "Cache TTL hours",
@@ -102,7 +132,13 @@ def config_cmd() -> None:
     cfg = Config.model_validate(
         {
             "contact_email": email,
-            "ollama": {"host": host, "model": model, "fast_model": fast_model},
+            "ollama": {
+                "provider": provider,
+                "host": host,
+                "api_key": api_key,
+                "model": model,
+                "fast_model": fast_model,
+            },
             "cache": {"ttl_hours": ttl},
             "search": {"brave_api_key": brave_key or None},
         }
@@ -125,19 +161,44 @@ def _prompt_email(default: str | None) -> str:
         click.echo("Not a plausible email; try again.", err=True)
 
 
-def _prompt_model(available_models: list[str], default: str | None) -> str:
+def _provider_label(provider: str) -> str:
+    return "OpenAI-compatible" if provider == "openai" else "Ollama"
+
+
+def _prompt_model(
+    available_models: list[str], default: str | None, provider: str = "ollama"
+) -> str:
     if available_models and default not in available_models:
         default = available_models[0]
-    return click.prompt("Ollama model", default=default)
+    return click.prompt(f"{_provider_label(provider)} model", default=default)
 
 
-def _prompt_fast_model(default: str | None) -> str | None:
+def _prompt_fast_model(default: str | None, provider: str = "ollama") -> str | None:
     raw = click.prompt(
-        "Fast Ollama model (optional, leave blank to skip)",
+        f"Fast {_provider_label(provider)} model (optional, leave blank to skip)",
         default=default or "",
         show_default=bool(default),
     ).strip()
     return raw or None
+
+
+def _models_url(provider: str, host: str) -> str:
+    if provider == "openai":
+        return f"{openai_base_url(host)}/models"
+    return f"{host.rstrip('/')}/api/tags"
+
+
+def _list_models(provider: str, host: str, api_key: str | None = None) -> list[str]:
+    if provider == "openai":
+        try:
+            r = httpx.get(
+                _models_url(provider, host), headers=auth_headers(api_key), timeout=5
+            )
+            r.raise_for_status()
+            return [m["id"] for m in r.json().get("data", [])]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return []
+    return _list_ollama_models(host)
 
 
 def _list_ollama_models(host: str) -> list[str]:
@@ -590,6 +651,8 @@ async def _process_one(
                 markdown,
                 cfg.ollama.request_timeout_s,
                 terse=opts.terse,
+                provider=cfg.ollama.provider,
+                api_key=cfg.ollama.api_key,
             )
         except OllamaUnavailableError as e:
             return _error(url, ErrorCode.OLLAMA_UNAVAILABLE, str(e))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 
 import httpx
@@ -77,11 +78,11 @@ RULES:
 
 
 class OllamaUnavailableError(Exception):
-    """Could not reach the configured Ollama host."""
+    """Could not reach the configured LLM host (Ollama or OpenAI-compatible)."""
 
 
 class OllamaTimeoutError(Exception):
-    """`/api/chat` exceeded the configured timeout."""
+    """The chat request exceeded the configured timeout."""
 
 
 class OllamaBadJsonError(Exception):
@@ -99,6 +100,56 @@ def build_prompt(question: str, markdown: str, terse: bool = False) -> str:
     return template.format(question=question, markdown=markdown)
 
 
+_THINK_RE = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL)
+
+
+def openai_base_url(host: str) -> str:
+    """Normalize an OpenAI-compatible host to its `/v1` base.
+
+    Accepts `http://localhost:8000` or `http://localhost:8000/v1` (with or
+    without a trailing slash) so users can paste whichever their server's
+    docs show.
+    """
+    base = host.rstrip("/")
+    return base if base.endswith("/v1") else f"{base}/v1"
+
+
+def auth_headers(api_key: str | None) -> dict[str, str]:
+    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+
+def _build_request(
+    provider: str, host: str, model: str, prompt: str, schema: dict
+) -> tuple[str, dict]:
+    messages = [{"role": "user", "content": prompt}]
+    if provider == "openai":
+        return f"{openai_base_url(host)}/chat/completions", {
+            "model": model,
+            "messages": messages,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "distill_result", "schema": schema},
+            },
+            "stream": False,
+        }
+    return f"{host.rstrip('/')}/api/chat", {
+        "model": model,
+        "messages": messages,
+        "format": schema,
+        "stream": False,
+    }
+
+
+def _extract_content(provider: str, payload: dict) -> str:
+    if provider == "openai":
+        choices = payload.get("choices") or [{}]
+        content = (choices[0].get("message") or {}).get("content") or ""
+        # Some servers inline reasoning-model output as <think>...</think>
+        # ahead of the JSON instead of splitting it into reasoning_content.
+        return _THINK_RE.sub("", content, count=1)
+    return payload.get("message", {}).get("content", "")
+
+
 async def distill(
     client: httpx.AsyncClient,
     host: str,
@@ -107,8 +158,14 @@ async def distill(
     markdown: str,
     timeout_s: int,
     terse: bool = False,
+    provider: str = "ollama",
+    api_key: str | None = None,
 ) -> tuple[DistillResult | TerseDistillResult, int, bool]:
-    """POST to Ollama's /api/chat, validate the response against the right schema.
+    """Ask the configured LLM for findings and validate the response schema.
+
+    `provider="ollama"` POSTs to Ollama's native `/api/chat` with the schema in
+    `format`. `provider="openai"` POSTs to `<host>/v1/chat/completions` with the
+    schema in `response_format` (json_schema), for OpenAI-compatible servers.
 
     Returns (result, elapsed_ms, truncated). When terse=True, the response is
     constrained to TerseDistillResult (no verbatim quotes). Retries once on
@@ -117,19 +174,20 @@ async def distill(
     """
     md, truncated = truncate(markdown)
     result_cls = TerseDistillResult if terse else DistillResult
-    body = {
-        "model": model,
-        "messages": [{"role": "user", "content": build_prompt(question, md, terse)}],
-        "format": result_cls.model_json_schema(),
-        "stream": False,
-    }
-    url = f"{host.rstrip('/')}/api/chat"
+    url, body = _build_request(
+        provider,
+        host,
+        model,
+        build_prompt(question, md, terse),
+        result_cls.model_json_schema(),
+    )
+    headers = auth_headers(api_key)
 
     start = time.monotonic()
     last_err: ValidationError | None = None
     for _ in range(2):
         try:
-            r = await client.post(url, json=body, timeout=timeout_s)
+            r = await client.post(url, json=body, headers=headers, timeout=timeout_s)
         except httpx.TimeoutException as e:
             raise OllamaTimeoutError(str(e)) from e
         except httpx.HTTPError as e:
@@ -138,7 +196,10 @@ async def distill(
         if r.status_code >= 400:
             raise OllamaUnavailableError(f"HTTP {r.status_code}: {r.text[:200]}")
 
-        content = r.json().get("message", {}).get("content", "")
+        try:
+            content = _extract_content(provider, r.json())
+        except ValueError as e:
+            raise OllamaUnavailableError(f"non-JSON response from {url}: {e}") from e
         try:
             result = result_cls.model_validate_json(content)
             elapsed_ms = int((time.monotonic() - start) * 1000)

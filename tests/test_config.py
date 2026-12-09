@@ -73,3 +73,38 @@ def test_brave_api_key_resolution(tmp_path, monkeypatch, yaml_key, env_value, ex
         monkeypatch.setenv("BRAVE_SEARCH_API_KEY", env_value)
 
     assert load_config(path).search.brave_api_key == expected
+
+
+def test_provider_defaults_to_ollama(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("contact_email: a@b.co\n")
+    cfg = load_config(path)
+    assert cfg.ollama.provider == "ollama"
+    assert cfg.ollama.api_key is None
+
+
+def test_openai_provider_round_trips(tmp_path, monkeypatch):
+    monkeypatch.delenv("DECANT_LLM_API_KEY", raising=False)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "contact_email: a@b.co\n"
+        "ollama:\n  provider: openai\n  host: http://localhost:8000/v1\n"
+        "  api_key: sk-x\n  model: Qwen3-8B-4bit\n"
+    )
+    cfg = load_config(path)
+    assert cfg.ollama.provider == "openai"
+    assert cfg.ollama.api_key == "sk-x"
+
+
+def test_unknown_provider_rejected(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("contact_email: a@b.co\nollama:\n  provider: bogus\n")
+    with pytest.raises(ValidationError):
+        load_config(path)
+
+
+def test_llm_api_key_env_overrides_file(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    path.write_text("contact_email: a@b.co\nollama:\n  api_key: from-file\n")
+    monkeypatch.setenv("DECANT_LLM_API_KEY", "from-env")
+    assert load_config(path).ollama.api_key == "from-env"
